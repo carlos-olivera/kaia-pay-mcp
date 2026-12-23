@@ -1,8 +1,8 @@
 {
   "name": "kaia-pay",
   "displayName": "Kaia-Pay",
-  "version": "0.1.0",
-  "description": "Cobros QR agénticos para comercios de Bolivia. El comercio indica monto y glosa; el servidor remoto emite el QR y el pagador confirma al escanear. Demo solo por invitación.",
+  "version": "1.0.0",
+  "description": "Cobros QR en bolivianos para comercios de Bolivia, desde Claude y con confirmación humana: el comercio indica y confirma el monto y la glosa, Kaia-Pay emite el QR y quien paga lo aprueba en su banca al escanearlo. Acceso a producción por invitación; Sandbox de registro libre.",
   "author": {
     "name": "Carlos Olivera Terrazas",
     "url": "https://github.com/carlos-olivera"
@@ -25,6 +25,6 @@
   "publisher": {
     "name": "ValidMe LLC",
     "url": "https://validme.tech/",
-    "note": "Publisher of the Claude Directory plugin listing. Kaia-Pay payment service is operated by KAIA-Bolivia SRL (https://kaialatam.com/)."
+    "note": "Publisher of the Claude Directory plugin listing. Kaia-Pay payment service is operated by Carlos Alberto Olivera Terrazas (https://pay.kaialatam.com/)."
   }
 }

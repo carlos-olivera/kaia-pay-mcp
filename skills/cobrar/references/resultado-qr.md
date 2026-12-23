@@ -1,6 +1,6 @@
 # Resultado de cobro QR
 
-Sincronizado con `carlos-olivera/kaia-pay` en `aed901d171dda8dd58476d7f6f1022057042079a`. Si el servidor cambia los campos, actualice este archivo y la vista `ui/qr-charge.html`.
+Describe la respuesta de las herramientas del MCP de Kaia-Pay (`https://mcp.pay.kaialatam.com/mcp`). Si el servidor cambia los campos, actualice este archivo y la vista `ui/qr-charge.html`.
 
 La herramienta responde con `content` (texto JSON y, si el QR se puede pagar, un bloque `image` PNG) y `structuredContent: { ok, data }` o `{ ok: false, error: { code, message } }`. El base64 del PNG no va dentro del JSON de `get_qr_image`; va en el bloque `image`.
 
@@ -11,7 +11,7 @@ Entrada mínima: `amount` (número, Bs) y `description` o `glosa`.
 Campos de `data` que el agente puede leer:
 
 - `chargeId`, `reference` (KPY-…)
-- `status`, `amount`, `amountCents`, `currency`, `description`
+- `status`, `amount` (texto decimal, p. ej. `"85.00"`), `amountCents` (entero, `8500`), `currency`, `description`
 - `expiresAt`
 - `qrPayable`, `qr_image_url`, `qr_page_url`, `qr_link_expires_at`
 - `qr.imagePngBase64` cuando la herramienta incluye la imagen en el JSON

@@ -1,22 +1,42 @@
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { FORBIDDEN, findMatches, textFiles } from "./public-hygiene.mjs";
 
-const root = new URL("..", import.meta.url).pathname;
+const root = fileURLToPath(new URL("..", import.meta.url));
 const read = (path) => readFileSync(join(root, path), "utf8");
+
+const MCP_URL = "https://mcp.pay.kaialatam.com/mcp";
+const API_URL = "https://api.pay.kaialatam.com";
+const SANDBOX_URL = "https://sandbox.pay.kaialatam.com";
 
 const plugin = JSON.parse(read(".claude-plugin/plugin.json"));
 const mcp = JSON.parse(read(".mcp.json"));
+const pkg = JSON.parse(read("package.json"));
 const errors = [];
 
+function requirePhrases(path, phrases) {
+  const text = read(path);
+  for (const phrase of phrases) {
+    if (!text.includes(phrase)) errors.push(`${path} missing ${phrase}`);
+  }
+  return text;
+}
+
+// Plugin manifest and MCP pointer
 if (plugin.name !== "kaia-pay") errors.push("plugin name");
 if (!plugin.description || !plugin.version || !plugin.author?.name || !plugin.license) {
   errors.push("plugin.json missing directory fields");
 }
+if (plugin.version !== pkg.version) errors.push("plugin.json and package.json versions differ");
+if (plugin.termsOfServiceUrl !== "https://pay.kaialatam.com/terminos.html") errors.push("plugin terms URL");
+if (plugin.privacyPolicyUrl !== "https://pay.kaialatam.com/privacidad.html") errors.push("plugin privacy URL");
 const server = mcp.mcpServers?.["kaia-pay"];
-if (server?.type !== "http" || server.url !== "https://mcp.kaia-pay.pay-bo.com/mcp") {
+if (server?.type !== "http" || server.url !== MCP_URL) {
   errors.push(".mcp.json must point at the production MCP URL");
 }
 
+// Skills
 const skills = ["cobrar", "reenviar-qr", "ventas-hoy", "qr-vencidos"];
 for (const name of skills) {
   const text = read(`skills/${name}/SKILL.md`);
@@ -24,55 +44,85 @@ for (const name of skills) {
     errors.push(`skill frontmatter: ${name}`);
   }
 }
+const cobrar = requirePhrases("skills/cobrar/SKILL.md", [
+  "create_qr_charge",
+  "get_qr_image",
+  "get_payment_status",
+  "BOB",
+]);
+if (/\bcart_id\s*:/.test(cobrar)) errors.push("cobrar skill must not pass cart fields");
 
-const cobrar = read("skills/cobrar/SKILL.md");
-for (const phrase of ["create_qr_charge", "get_qr_image", "get_payment_status", "encript64"]) {
-  if (!cobrar.includes(phrase)) errors.push(`cobrar skill missing ${phrase}`);
-}
-if (/\b(cart_id|codProducto|catProducto)\s*:/.test(cobrar)) {
-  errors.push("cobrar skill must not pass SKU fields");
-}
-
-const html = read("ui/qr-charge.html");
-for (const phrase of [
+// MCP App view
+const html = requirePhrases("ui/qr-charge.html", [
   "ui/initialize",
   "ui/notifications/initialized",
   "ui/notifications/tool-result",
   "Mostrar QR al cliente",
   "qr_image_url",
   "get_payment_status",
-]) {
-  if (!html.includes(phrase)) errors.push(`ui missing ${phrase}`);
-}
+]);
 if (/<script[^>]+src=/.test(html) || /unpkg\.com|esm\.sh|cdn\./.test(html)) {
   errors.push("ui must stay self-contained");
 }
 
-const readme = read("README.md");
-for (const phrase of ["Security model", "mcp.kaia-pay.pay-bo.com/mcp", "kp:read", "kp:charge", "encript64"]) {
-  if (!readme.includes(phrase)) errors.push(`README missing ${phrase}`);
-}
-const prose = readme.replace(/```[\s\S]*?```/g, " ");
-const words = prose.split(/\s+/).filter(Boolean).length;
+// Docs and legal
+const readme = requirePhrases("README.md", [
+  "Security model",
+  MCP_URL,
+  "https://mcp.pay.kaialatam.com/.well-known/oauth-protected-resource",
+  API_URL,
+  `${SANDBOX_URL}/sandbox/signup`,
+  "kp:read",
+  "kp:charge",
+  "docs/SANDBOX.md",
+  "openapi/openapi-v1.yaml",
+  "sdk/",
+  "examples/",
+]);
+const words = readme.replace(/```[\s\S]*?```/g, " ").split(/\s+/).filter(Boolean).length;
 if (words < 40) errors.push(`README prose too short (${words})`);
+requirePhrases("docs/SANDBOX.md", [`${SANDBOX_URL}/sandbox/signup`, `${SANDBOX_URL}/mcp`, "X-PayBo-Signature"]);
+requirePhrases("ui/README.md", [MCP_URL]);
+for (const path of ["TERMS.md", "PRIVACY.md"]) {
+  requirePhrases(path, [
+    "Carlos Alberto Olivera Terrazas",
+    "carlos.olivera@kaialatam.com",
+    "prod-2026-12-v1.0",
+    "ValidMe LLC",
+    MCP_URL,
+  ]);
+}
 
+// OpenAPI: canonical servers only, real wire headers
+const openapi = requirePhrases("openapi/openapi-v1.yaml", [
+  `- url: ${API_URL}`,
+  `- url: ${SANDBOX_URL}`,
+  "X-PayBo-Signature",
+  "X-PayBo-Event-Id",
+  "X-PayBo-Event-Type",
+]);
+for (const [, url] of openapi.matchAll(/^\s*- url: (\S+)/gm)) {
+  if (url !== API_URL && url !== SANDBOX_URL) errors.push(`openapi: unexpected server ${url}`);
+}
+
+// Nothing internal, no secrets
+for (const { name, pattern } of FORBIDDEN) {
+  for (const where of findMatches(root, pattern)) errors.push(`forbidden text (${name}) in ${where}`);
+}
 const secret = new RegExp(
-  ["sk_" + "live", "sk_" + "test", "rk_" + "live", "rk_" + "test", "BEGIN PRIVATE KEY", "client_" + "secret"].join("|"),
+  [
+    ...["sk_", "rk_"].flatMap((p) => [p + "live", p + "test"]),
+    "BEGIN [A-Z ]*PRIVATE" + " KEY",
+    "client_" + "secret",
+    // Real Kaia-Pay credentials; placeholders such as pbk_test_TU_KEY or whsec_… do not match.
+    "pbk_(live|test|admin)_(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{20,}",
+    "whsec_(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{20,}",
+  ].join("|"),
   "i",
 );
-function walk(dir) {
-  for (const entry of readdirSync(dir)) {
-    if (entry === ".git" || entry === "node_modules" || entry === "check-scaffold.mjs") continue;
-    const path = join(dir, entry);
-    const st = statSync(path);
-    if (st.isDirectory()) walk(path);
-    else if (st.size < 256 * 1024 && !path.endsWith(".png")) {
-      const body = readFileSync(path, "utf8");
-      if (secret.test(body)) errors.push(`secret-like pattern in ${path}`);
-    }
-  }
+for (const { path, text } of textFiles(root)) {
+  if (secret.test(text)) errors.push(`secret-like pattern in ${path}`);
 }
-walk(root);
 
 if (errors.length) {
   console.error(errors.join("\n"));

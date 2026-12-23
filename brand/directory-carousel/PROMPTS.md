@@ -1,7 +1,7 @@
 # Claude Directory carousel — paired prompts
 
-PNG ≥1000px. Shots 01–03 = MCP App `ui://kaia-pay/qr-charge` (mock demo data, not a live charge).
-Shots 04–05 = product connect/onboarding context.
+PNG ≥1000px. Shots 01–03 = MCP App view `ui/qr-charge.html` with sample data (not a live charge; the sample QR only encodes `https://pay.kaialatam.com/`).
+Shots 04–05 = `/connect` pages with a sample merchant name.
 
 ## 01-confirm-before-qr.png
 

@@ -2,7 +2,7 @@
 
 Archivo único: `qr-charge.html`.
 
-El host (Claude) lo carga en un iframe aislado cuando el servidor MCP publica este HTML como recurso `ui://`. Este repositorio no ejecuta el servidor de pagos. El servidor de producción sigue en [carlos-olivera/kaia-pay](https://github.com/carlos-olivera/kaia-pay), URL `https://mcp.kaia-pay.pay-bo.com/mcp`.
+El host (Claude) lo carga en un iframe aislado cuando el servidor MCP publica este HTML como recurso `ui://`. Este repositorio no ejecuta el servidor de pagos: el MCP de producción atiende en `https://mcp.pay.kaialatam.com/mcp`.
 
 ## Contrato que la vista espera
 
@@ -17,18 +17,22 @@ Hasta que el comercio pulsa **Mostrar QR al cliente**, el QR permanece oculto. E
 
 `get_payment_status` (botón Actualizar estado, y un sondeo corto después de confirmar) solo cambia la insignia de estado. No crea otro cobro.
 
-## Qué tiene que registrar el servidor
+## Cómo la publica el servidor
 
-TODO-sync-with-server. En `carlos-olivera/kaia-pay`, publicar este archivo como recurso MCP App y enlazarlo a las herramientas de QR. Borrador:
+El MCP de Kaia-Pay ya registra la vista como recurso MCP App y la enlaza a las herramientas de QR:
 
-- URI: `ui://kaia-pay/qr-charge`
+- URI: `ui://kaia-pay/qr-charge-<versión>`. La versión cambia con el HTML, porque hay hosts que lo guardan en caché por URI. `ui://kaia-pay/qr-charge` sigue como alias.
 - MIME: `text/html;profile=mcp-app`
-- Herramientas: `create_qr_charge` y `get_qr_image`, con `_meta.ui.resourceUri` apuntando a esa URI
-- `ui.domain` para Claude, hash del URL del servidor: `88ed1d77376931a3813d0153d8dd6ba4.claudemcpcontent.com`
-- CSP: la vista no carga scripts ni imágenes de otra red. No hace falta `resourceDomains` si el HTML se sirve inline. La imagen del QR va en `data:`.
+- Herramientas: `create_qr_charge` y `get_qr_image`, con `_meta.ui.resourceUri` apuntando a esa URI.
+- `ui.domain` para Claude: los primeros 32 caracteres hex del SHA-256 del URL del servidor. Para `https://mcp.pay.kaialatam.com/mcp` es `d23d479b72d108b029ecf864bf944223.claudemcpcontent.com`.
+- CSP: la vista no carga scripts ni imágenes de otra red. No hace falta `resourceDomains`. La imagen del QR va en `data:`.
 
-Sin ese registro, Claude sigue usando las herramientas en texto. El plugin no reimplementa `encript64` ni el cobro.
+Si el host no dibuja vistas, las herramientas responden igual con texto e imagen. El plugin no reimplementa el cobro.
 
 ## Probar la vista sola
 
 Abra `qr-charge.html` en el navegador (nivel superior, sin iframe). Carga un cobro de prueba, no un QR de pago. El botón de confirmar revela la imagen; **Simular pago** cambia la insignia a Pagado.
+
+## Origen de esta copia
+
+`qr-charge.html` se genera desde la plantilla del servidor de Kaia-Pay, sin el correo de soporte. No la edite a mano: se regenera desde el servidor. Es una copia de referencia y va por detrás de la vista que sirve producción: solo dibuja el cobro si `amount` llega como número, mientras que el MCP lo envía como texto decimal (`"85.00"`), que la vista del servidor sí lee.

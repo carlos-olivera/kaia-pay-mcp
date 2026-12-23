@@ -1,0 +1,1728 @@
+# Kaia-Pay REST API v1 · versión 1.1.0 · copia pública de la especificación (sha256 de la fuente: 8c1c43478e3f2f7f78a00ebddabdb02f988db392c454a6f6a0799c02b99b449b).
+# Se sincroniza desde el servidor de Kaia-Pay. Los cambios de contrato se hacen allá, no en este archivo.
+openapi: 3.1.0
+info:
+  title: Kaia-Pay REST API v1
+  version: 1.1.0
+  summary: Cobros QR (Bolivia, Bs), estado de pago, límites, dispersiones y webhooks para comercios.
+  description: |
+    API REST para comercios de Kaia-Pay. Kaia-Pay es **MCP-first**: esta REST es el espejo **Fase A**
+    de las tools MCP del comercio para cobros QR, estado de pago, límites, dispersiones y webhooks
+    (mismos casos de uso y mismas reglas de autenticación), pensada para integraciones backend (tu
+    web o app). **No** es un 1:1 de todas las tools MCP (ver «Solo por MCP» abajo).
+
+    - **Acceso:** producción, solo por invitación; Sandbox, registro libre en
+      https://sandbox.pay.kaialatam.com (sin dinero real).
+    - **Producción:** `https://api.pay.kaialatam.com` (keys `pbk_live_…`).
+      **Sandbox:** `https://sandbox.pay.kaialatam.com` (`pbk_test_…`).
+
+    - **Autenticación:** `Authorization: Bearer pbk_live_…` en producción, `pbk_test_…` en el sandbox.
+    - **Idempotencia:** cabecera `Idempotency-Key` (8–64 caracteres). Obligatoria en `POST /v1/charges` y
+      `POST /v1/charges/{chargeId}/cancel`; opcional en las mutaciones del webhook. Repetir la misma
+      clave dentro de 24 h devuelve la respuesta guardada. Diferencia con MCP: la tool
+      `create_qr_charge` acepta llamadas sin `idempotencyKey` (el servidor deriva una con ventana de
+      2 minutos); en REST la clave es obligatoria (si falta, 400 `VALIDATION_ERROR`).
+    - **Respuestas:** siempre `{ok: true, data}` o `{ok: false, error: {code, message, details?}}`.
+    - **Montos:** bolivianos (BOB) con hasta 2 decimales; los campos `…Cents` son enteros en centavos.
+    - **Fechas:** ISO 8601 en UTC; las fechas de calendario (`YYYY-MM-DD`) son de `America/La_Paz`.
+    - **Webhooks:** eventos firmados con `X-PayBo-Signature` (ver `webhooks` y la guía).
+
+    **Solo por MCP** (sin endpoint `/v1`):
+
+    - Reportes: `cash_close`, `list_transactions`, `transactions_summary`, `get_transaction`,
+      `get_daily_digest`, `list_pending_qrs`.
+    - Avisos de pago: `list_payment_notifications`, `list_events`.
+    - Perfil: `get_profile`, `update_profile`, `upload_logo`, `set_timezone`, `get_server_date`.
+    - API key: `rotate_api_key`.
+    - Stripe/USD: `start_stripe_connection`, `list_provider_connections`, `create_payment_link`,
+      `get_payment`, `refresh_payment_status`, `request_refund`, `confirm_refund`, `list_refunds`.
+    - Notificaciones por email: `get_notification_settings`, `update_notification_settings`,
+      `send_test_notification`.
+
+    Esta especificación es la fuente única de la documentación: de acá salen la tool MCP
+    `get_api_docs` y la página https://pay.kaialatam.com/docs/rest.html.
+  contact:
+    name: Kaia-Pay (Carlos Alberto Olivera Terrazas)
+    url: https://pay.kaialatam.com/
+    email: carlos.olivera@kaialatam.com
+
+servers:
+  - url: https://api.pay.kaialatam.com
+    description: Producción (keys `pbk_live_`)
+  - url: https://sandbox.pay.kaialatam.com
+    description: Sandbox (keys `pbk_test_`; proveedor de pagos simulado, sin dinero real)
+
+security:
+  - merchantApiKey: []
+
+tags:
+  - name: Cobros
+    description: Crear, listar, consultar, compartir, anular y reconsultar cobros QR.
+  - name: Pagos
+    description: Estado de pago de un cobro (solo lectura).
+  - name: Límites
+    description: Límite por cobro y consumo semanal.
+  - name: Dispersiones
+    description: Liquidación (abono) del proveedor de pagos al comercio.
+  - name: Webhook
+    description: Configuración, prueba y entregas del webhook del comercio.
+  - name: Sandbox
+    description: Endpoints de prueba (`/v1/test/*`). Solo existen en el sandbox; en producción responden 404.
+  - name: Sandbox admin
+    description: Operación interna del sandbox con key `pbk_admin_` (no la usan los comercios).
+
+x-webhook-api-version: '2026-11-10'
+
+x-rate-limits:
+  - scope: REST /v1 por IP
+    limit: 600 solicitudes por minuto
+  - scope: REST /v1 por API key
+    limit: 300 solicitudes por minuto
+  - scope: Sandbox /v1/test/* por IP
+    limit: 300 solicitudes por minuto
+  - scope: Receptor del webhook-sink (sandbox) por token
+    limit: 120 solicitudes por minuto
+  - scope: Al superarlo
+    limit: HTTP 429, error.code RATE_LIMITED y cabecera Retry-After (segundos)
+
+x-error-codes:
+  - code: VALIDATION_ERROR
+    http: 400
+    description: Parámetros inválidos o falta Idempotency-Key. `details` trae `[{path, message}]`.
+  - code: UNAUTHORIZED
+    http: 401
+    description: API key ausente, inválida o revocada, o key del otro entorno (`pbk_live_` en sandbox o `pbk_test_` en producción).
+  - code: FORBIDDEN
+    http: 403
+    description: La key no tiene permiso para la operación.
+  - code: NOT_FOUND
+    http: 404
+    description: El recurso no existe o es de otro comercio (también rutas inexistentes).
+  - code: CONFLICT
+    http: 409
+    description: El estado actual no permite la operación.
+  - code: INVALID_TRANSITION
+    http: 409
+    description: Transición de estado no válida (p. ej. anular un cobro ya pagado).
+  - code: IDEMPOTENCY_KEY_REUSED
+    http: 409
+    description: La misma Idempotency-Key se usó con otros parámetros u otra operación.
+  - code: IDEMPOTENCY_IN_PROGRESS
+    http: 409
+    description: Hay otra solicitud con la misma Idempotency-Key en curso; reintentá en unos segundos.
+  - code: AMOUNT_EXCEEDS_PER_TX_LIMIT
+    http: 422
+    description: El monto supera el límite por cobro (100 Bs por defecto, o el del comercio).
+  - code: WEEKLY_LIMIT_EXCEEDED
+    http: 422
+    description: El cobro superaría el límite de 7 días móviles (500 Bs por defecto, o el del comercio).
+  - code: DAILY_LIMIT_EXCEEDED
+    http: 422
+    description: |
+      Supera un tope **diario** (hoy solo los cobros Stripe en USD: creados o reembolsados por día
+      calendario del comercio). Los cobros QR en BOB no tienen tope diario: usan el límite por
+      cobro y el de 7 días móviles (`AMOUNT_EXCEEDS_PER_TX_LIMIT`, `WEEKLY_LIMIT_EXCEEDED`).
+  - code: DEMO_EXPIRED
+    http: 422
+    description: Terminó el período de demo del comercio.
+  - code: MERCHANT_NOT_ACTIVE
+    http: 422
+    description: El comercio está pausado o no activo.
+  - code: RATE_LIMITED
+    http: 429
+    description: Demasiadas solicitudes; esperá los segundos de Retry-After.
+  - code: PROVIDER_ERROR
+    http: 500
+    description: Falló el proveedor de pagos al emitir o consultar el QR. En el sandbox, 502.
+  - code: INTERNAL_ERROR
+    http: 500
+    description: Error interno. Reintentá con la misma Idempotency-Key.
+
+components:
+  securitySchemes:
+    merchantApiKey:
+      type: http
+      scheme: bearer
+      bearerFormat: pbk_live_… (producción) | pbk_test_… (sandbox)
+      description: |
+        API key del comercio. En producción `pbk_live_…`; en el sandbox `pbk_test_…`. Una key de un
+        entorno en el otro responde 401 con un mensaje que lo explica. No es OAuth: el OAuth del
+        Claude Directory es solo para conectar el agente MCP.
+    sandboxAdminKey:
+      type: http
+      scheme: bearer
+      bearerFormat: pbk_admin_…
+      description: Key admin del sandbox (operación interna de Kaia-Pay).
+
+  parameters:
+    chargeId:
+      name: chargeId
+      in: path
+      required: true
+      schema: { type: string, minLength: 3, maxLength: 64 }
+      description: ID del cobro (`ch_…`).
+      example: ch_01JC8Z4Q2W3E4R5T6Y7U8I9O0P
+    deliveryId:
+      name: deliveryId
+      in: path
+      required: true
+      schema: { type: string }
+      description: ID de la entrega (`whd_…`).
+      example: whd_01JC8Z9X0C1V2B3N4M5L6K7J8H
+    idempotencyKeyRequired:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, minLength: 8, maxLength: 64 }
+      description: Clave de idempotencia (24 h). Repetirla devuelve la misma respuesta.
+      example: pedido-4711-cobro
+    idempotencyKeyOptional:
+      name: Idempotency-Key
+      in: header
+      required: false
+      schema: { type: string, minLength: 8, maxLength: 64 }
+      description: Opcional. Sin ella cada llamada es una operación nueva.
+      example: webhook-config-001
+    sinkToken:
+      name: token
+      in: path
+      required: true
+      schema: { type: string }
+      description: Token del sink devuelto por `POST /v1/test/webhook-sink`.
+    sandboxMerchantId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+      description: ID del comercio del sandbox (`mer_…`).
+
+  headers:
+    RetryAfter:
+      description: Segundos que hay que esperar antes de reintentar.
+      schema: { type: integer }
+
+  responses:
+    BadRequest:
+      description: Parámetros inválidos (VALIDATION_ERROR).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example:
+            ok: false
+            error:
+              code: VALIDATION_ERROR
+              message: Parámetros inválidos
+              details: [{ path: [amount], message: 'Too small: expected number to be >=0.01' }]
+    Unauthorized:
+      description: API key ausente, inválida o del otro entorno (UNAUTHORIZED).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example: { ok: false, error: { code: UNAUTHORIZED, message: API key inválida } }
+    NotFound:
+      description: No existe o es de otro comercio (NOT_FOUND).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example: { ok: false, error: { code: NOT_FOUND, message: Cobro no encontrado } }
+    Conflict:
+      description: Conflicto de estado o de idempotencia (CONFLICT, INVALID_TRANSITION, IDEMPOTENCY_*).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    Unprocessable:
+      description: Límite superado o comercio no habilitado (AMOUNT_EXCEEDS_PER_TX_LIMIT, WEEKLY_LIMIT_EXCEEDED, DEMO_EXPIRED, MERCHANT_NOT_ACTIVE…).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example:
+            ok: false
+            error: { code: AMOUNT_EXCEEDS_PER_TX_LIMIT, message: El monto supera el límite por cobro }
+    RateLimited:
+      description: Demasiadas solicitudes (RATE_LIMITED).
+      headers:
+        Retry-After: { $ref: '#/components/headers/RetryAfter' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example: { ok: false, error: { code: RATE_LIMITED, message: Demasiadas solicitudes } }
+    ServerError:
+      description: Error del proveedor o interno (PROVIDER_ERROR, INTERNAL_ERROR).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  schemas:
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string, description: 'Código estable (ver x-error-codes)', example: VALIDATION_ERROR }
+        message: { type: string, description: Mensaje en español para personas }
+        details: { description: 'Detalle opcional (p. ej. [{path, message}] en validaciones)' }
+
+    ErrorResponse:
+      type: object
+      required: [ok, error]
+      properties:
+        ok: { const: false }
+        error: { $ref: '#/components/schemas/Error' }
+
+    OkResponse:
+      type: object
+      required: [ok, data]
+      properties:
+        ok: { const: true }
+        data: {}
+
+    ChargeStatus:
+      type: string
+      enum:
+        [
+          created,
+          qr_pending,
+          qr_issued,
+          cancel_requested,
+          paid,
+          paid_late,
+          cancelled,
+          expired,
+          failed,
+          refunded,
+          partially_refunded,
+        ]
+      description: |
+        `qr_issued` = QR emitido, pendiente de pago. Finales: `paid`, `paid_late` (pagado después del
+        vencimiento), `cancelled`, `expired` (incluye QR rechazado o bloqueado por el proveedor) y `failed`.
+
+    CreateChargeInput:
+      type: object
+      required: [amount]
+      properties:
+        amount: { type: number, minimum: 0.01, description: 'Monto en Bs (BOB), hasta 2 decimales' }
+        description: { type: string, maxLength: 120, description: 'Glosa del cobro (def. "Cobro QR")' }
+        glosa: { type: string, maxLength: 120, description: Alias de description (mandá solo uno) }
+        fechaVencimiento:
+          type: string
+          pattern: '^\d{4}-\d{2}-\d{2}$'
+          description: |
+            Día de vencimiento, YYYY-MM-DD en America/La_Paz, entre hoy y hoy + 30 días. Sin fecha: hoy,
+            o **mañana** si faltan menos de 15 minutos para la medianoche de La Paz. Hoy (o mañana por
+            ese pase) sin `tiempoDuracion` → vence a los **15 minutos** (default de la plataforma,
+            `QR_DEFAULT_DURATION_MINUTES`), recortado a las 23:59:59.999 de La Paz. Fecha futura sin
+            `tiempoDuracion` → vale hasta las 23:59:59.999 de La Paz de ese día (no se envía duración al
+            proveedor). Con la fecha de hoy explícita, si el QR vencería en menos de 1 minuto → 400
+            `VALIDATION_ERROR`: pedí la fecha de mañana.
+        tiempoDuracion:
+          type: integer
+          minimum: 1
+          maximum: 999
+          description: |
+            Minutos de vigencia (1–999). Vence a los N minutos, nunca después del fin del día de
+            `fechaVencimiento` (23:59:59.999 La Paz). Sin él: 15 minutos si vence hoy; fin del día si la
+            fecha es futura.
+        expiresInMinutes:
+          type: integer
+          minimum: 1
+          maximum: 999
+          deprecated: true
+          description: Obsoleto, alias de `tiempoDuracion` (se sigue aceptando). Si mandás los dos, deben ser iguales. Preferí `tiempoDuracion`.
+        pos: { type: string, maxLength: 50, description: Punto o terminal }
+        cajero: { type: string, maxLength: 50, description: Usuario o cajero }
+        canal: { type: string, enum: [WEB, MOVIL] }
+        nombreComercio: { type: string, maxLength: 20, description: 'Nombre en el QR (def. el del comercio)' }
+        usoUnico: { type: boolean, const: true, description: 'Solo true (uso único): un QR = un pago; no hay QR multiuso' }
+        externalReference: { type: string, maxLength: 100, description: Tu referencia interna (no es única) }
+        metadata:
+          type: object
+          description: Pares clave/valor tuyos (clave ≤ 40, valor ≤ 500)
+          additionalProperties: { type: string, maxLength: 500 }
+        idempotencyKey:
+          type: string
+          minLength: 8
+          maxLength: 64
+          description: Alternativa a la cabecera Idempotency-Key (si están las dos, gana el cuerpo)
+
+    Charge:
+      type: object
+      description: |
+        Cobro. Los campos se agregan con el tiempo; ignorá los que no conozcas. Si tu comercio tiene
+        Stripe habilitado, `GET /v1/charges` (y el detalle) puede incluir cobros de checkout en USD con
+        campos extra (`kind`, `paymentUrl`, `livemode`, `fees`, `feeStatus`, `net`, `refunded`,
+        `disputed`, etc.), aunque no haya rutas REST para crearlos.
+      properties:
+        chargeId: { type: string, example: ch_01JC8Z4Q2W3E4R5T6Y7U8I9O0P }
+        reference: { type: string, description: 'idTrans KPY-… (única por cobro)', example: KPY-3f9a1c0b7d2e4a68 }
+        status: { $ref: '#/components/schemas/ChargeStatus' }
+        amount: { type: string, description: Decimal con 2 cifras, example: '85.00' }
+        amountCents: { type: integer, example: 8500 }
+        currency: { type: string, example: BOB }
+        description: { type: string }
+        externalReference: { type: [string, 'null'] }
+        metadata: { type: object, additionalProperties: { type: string } }
+        provider: { type: string, description: Identificador interno del proveedor de pagos }
+        providerPaymentId: { type: [string, 'null'], description: ID del pago en el proveedor (si lo hay) }
+        qr:
+          type: [object, 'null']
+          properties:
+            payload: { type: [string, 'null'] }
+            imagePngBase64:
+              type: [string, 'null']
+              description: 'PNG en base64. Viene al crear y en GET /v1/charges/{chargeId}; no en el listado. Mirá qrPayable antes de mostrarlo'
+            expiresAt: { type: string, format: date-time }
+        expiresAt: { type: [string, 'null'], format: date-time, description: Vencimiento efectivo }
+        qrParams: { type: [object, 'null'], description: 'Parámetros efectivos del QR (fecha, duración, pos, cajero, canal…)' }
+        paidAt: { type: [string, 'null'], format: date-time }
+        payer:
+          type: [object, 'null']
+          properties:
+            name: { type: [string, 'null'] }
+            document: { type: [string, 'null'], description: Enmascarado }
+            bankCode: { type: [string, 'null'] }
+            providerTxId: { type: [string, 'null'] }
+        amountMismatch: { type: [object, 'null'], description: Pago informado con importe distinto (no se marca pagado) }
+        failureReason: { type: [string, 'null'] }
+        cancelledAt: { type: [string, 'null'], format: date-time }
+        createdAt: { type: string, format: date-time }
+        statusHistory: { type: array, items: { type: object }, description: 'Solo en GET /v1/charges/{chargeId}' }
+        qrPayable: { type: boolean, description: 'Solo en GET /v1/charges/{chargeId}: si el QR todavía se puede pagar' }
+        serverDate:
+          type: object
+          description: 'Solo en POST /v1/charges: fecha del servidor, útil para armar fechaVencimiento'
+          properties:
+            today: { type: string, format: date, description: 'YYYY-MM-DD en America/La_Paz', example: '2026-11-10' }
+            timezone: { type: string, example: America/La_Paz }
+        qr_image_url:
+          type: [string, 'null']
+          description: |
+            PNG público del QR (vence con el QR). Los tres campos `qr_*` vienen solo al crear el cobro y en
+            `GET /v1/charges/{chargeId}/qr` (enlaces nuevos en cada llamada). No vienen en el listado ni en
+            `GET /v1/charges/{chargeId}`.
+        qr_page_url:
+          type: [string, 'null']
+          description: 'Página pública con el QR (al crear y en GET /v1/charges/{chargeId}/qr; no en el listado ni en GET /v1/charges/{chargeId})'
+        qr_link_expires_at:
+          type: [string, 'null']
+          format: date-time
+          description: 'Vencimiento de los enlaces (al crear y en GET /v1/charges/{chargeId}/qr; no en el listado ni en GET /v1/charges/{chargeId})'
+
+    QrShare:
+      type: object
+      properties:
+        chargeId: { type: string }
+        reference: { type: string }
+        status: { $ref: '#/components/schemas/ChargeStatus' }
+        qrState: { type: string, enum: [payable, paid, expired, cancelled, unavailable] }
+        amount: { type: string }
+        amountCents: { type: integer }
+        currency: { type: string }
+        description: { type: string }
+        expiresAt: { type: [string, 'null'], format: date-time }
+        qrPayable: { type: boolean }
+        qr_image_url: { type: [string, 'null'] }
+        qr_page_url: { type: [string, 'null'] }
+        qr_link_expires_at: { type: [string, 'null'], format: date-time }
+        message: { type: [string, 'null'], description: Por qué no hay QR (si no es pagable) }
+
+    PaymentStatus:
+      type: object
+      properties:
+        chargeId: { type: string }
+        reference: { type: string }
+        externalReference: { type: [string, 'null'], description: Tu referencia interna }
+        status: { $ref: '#/components/schemas/ChargeStatus' }
+        paid: { type: boolean }
+        paidAt: { type: [string, 'null'], format: date-time }
+        amount: { type: string }
+        amountCents: { type: integer }
+        currency: { type: string }
+        detectedBy: { type: [string, 'null'], enum: [polling, webhook, null] }
+        webhookReceived: { type: boolean }
+        webhookReceivedAt: { type: [string, 'null'], format: date-time, description: Cuándo llegó el webhook del proveedor }
+        pollingDetectedAt: { type: [string, 'null'], format: date-time, description: Cuándo lo detectó la consulta periódica al proveedor }
+        webhookLagMs: { type: [integer, 'null'] }
+        lastPolledAt: { type: [string, 'null'], format: date-time }
+        amountMismatch: { type: [object, 'null'] }
+
+    LimitsUsage:
+      type: object
+      description: |
+        Límites efectivos del comercio y consumo: es la fuente de verdad. BOB (QR): 100 Bs por cobro
+        y 500 Bs en 7 días móviles por defecto, o los límites ampliados del comercio (`higherLimits`).
+      properties:
+        currency: { type: string, example: BOB }
+        perTx: { type: string, description: Límite por cobro (Bs), example: '100.00' }
+        weeklyLimit: { type: string, example: '500.00' }
+        weeklyUsed: { type: string }
+        weeklyRemaining: { type: string }
+        cents: { type: object, description: Los mismos valores en centavos }
+        windowDays: { type: integer, example: 7 }
+        demoEndsAt: { type: [string, 'null'], format: date-time }
+        status: { type: string, description: 'Estado del comercio (active, paused, expired…)' }
+        byProvider:
+          type: array
+          description: |
+            Solo si el comercio tiene Stripe habilitado: topes por proveedor y moneda, con el consumo del
+            día calendario en la zona horaria del comercio. Por defecto, Stripe USD: US$500 por cobro,
+            US$2.000 creados por día y US$500 reembolsados por día.
+          items:
+            type: object
+            properties:
+              provider: { type: string, example: stripe }
+              currency: { type: string, example: USD }
+              perTx: { type: [string, 'null'], example: '500.00' }
+              daily: { type: [string, 'null'], description: Tope diario de cobros creados, example: '2000.00' }
+              refundDaily: { type: [string, 'null'], description: Tope diario de reembolsos, example: '500.00' }
+              window: { type: [object, 'null'], description: 'Tope de ventana móvil {amount, days}, si aplica' }
+              minor: { type: object, description: Los mismos topes en unidades menores (centavos) }
+              day: { type: string, format: date, description: Día calendario del consumo (zona del comercio) }
+              timezone: { type: string, example: America/La_Paz }
+              createdToday: { type: string }
+              refundedToday: { type: string }
+              createdTodayMinor: { type: integer }
+              refundedTodayMinor: { type: integer }
+
+    SettlementTransaction:
+      type: object
+      properties:
+        transactionId: { type: integer }
+        txnCode: { type: string, description: 'PI_ + idTxPagoQR' }
+        txnDate: { type: string, description: 'yyyy-MM-ddTHH:mm:ss (proveedor de pagos)' }
+        txnStatus: { type: string }
+        currency: { type: string }
+        amountCents: { type: [integer, 'null'] }
+        amount: { type: [string, 'null'], description: Decimal con 2 cifras }
+        commissionCents: { type: [integer, 'null'] }
+        commission: { type: [string, 'null'] }
+        commissionType:
+          type: [string, 'null']
+          description: AMOUNT_TRANSACTION | AMOUNT_BATCH | QUANTITY_TRANSACTION | QUANTITY_BATCH (solo si el proveedor lo informa)
+        summable: { type: boolean, description: 'false en filas *_BATCH: su comisión es del lote, no se suma por fila' }
+
+    Settlement:
+      type: object
+      description: |
+        Dispersión sincronizada a Kaia-Pay (08:00 y 12:00 de La Paz). El proveedor de pagos liquida
+        a la cuenta registrada; Kaia-Pay solo informa. Para conciliar usá los campos en centavos.
+      properties:
+        dispersionId: { type: integer }
+        calcDate: { type: string, format: date, description: Fecha de cálculo (YYYY-MM-DD) }
+        periodStart: { type: string }
+        periodEnd: { type: string }
+        state:
+          type: string
+          enum: [calculated, detailed, confirmed, rejected, closed, notified]
+          description: 'Avance interno: calculated → detailed → confirmed | rejected | closed → notified'
+        outcome:
+          type: string
+          enum: [open, unknown, confirmed, rejected, closed]
+          description: Resultado para el comercio; open = sigue en curso
+        confirmed: { type: boolean }
+        rejected: { type: boolean }
+        providerStatus: { type: string, description: 'Status crudo de la dispersión (ToSendDispersion, CurrentlySettling, SettlementInProcess, Processed)' }
+        settlementStatus: { type: [string, 'null'], description: 'Status crudo del abono (ToSend, Sending, Pending, Confirmed, Rejected, Failed)' }
+        currency: { type: string }
+        grossAmountCents: { type: [integer, 'null'] }
+        grossAmount: { type: [string, 'null'] }
+        commissionCents: { type: [integer, 'null'] }
+        commission: { type: [string, 'null'] }
+        netAmountCents: { type: [integer, 'null'], description: Monto abonado al comercio }
+        netAmount: { type: [string, 'null'] }
+        quantity: { type: [integer, 'null'] }
+        commissionMode: { type: [string, 'null'], description: 'PER_TRANSACTION | BATCH | MIXED (solo si el proveedor lo informa)' }
+        transactionsCount: { type: [integer, 'null'] }
+        accountMasked: { type: [string, 'null'], example: '****7890' }
+        settlementConfirmedTime: { type: [string, 'null'] }
+        confirmedAt: { type: [string, 'null'], format: date-time }
+        rejectedAt: { type: [string, 'null'], format: date-time }
+        closedAt: { type: [string, 'null'], format: date-time }
+        notifiedAt: { type: [string, 'null'], format: date-time }
+        lastSyncedAt: { type: string, format: date-time }
+        transactions:
+          type: array
+          maxItems: 100
+          items: { $ref: '#/components/schemas/SettlementTransaction' }
+
+    WebhookEventType:
+      type: string
+      enum:
+        [
+          charge.created,
+          charge.paid,
+          charge.cancelled,
+          charge.expired,
+          charge.failed,
+          merchant.status_changed,
+          settlement.confirmed,
+          settlement.rejected,
+        ]
+
+    WebhookConfig:
+      type: object
+      description: Configuración del webhook (nunca incluye el secreto).
+      properties:
+        url: { type: string }
+        events: { type: array, items: { $ref: '#/components/schemas/WebhookEventType' } }
+        status: { type: string, enum: [active, disabled] }
+        createdAt: { type: [string, 'null'], format: date-time }
+        lastSuccessAt: { type: [string, 'null'], format: date-time }
+        lastFailureAt: { type: [string, 'null'], format: date-time }
+        failureStreakSince: { type: [string, 'null'], format: date-time }
+        disabledAt: { type: [string, 'null'], format: date-time }
+        disabledReason: { type: [string, 'null'] }
+        secretRotatedAt: { type: [string, 'null'], format: date-time }
+        previousSecretValidUntil: { type: [string, 'null'], format: date-time }
+        apiVersion: { type: string, example: '2026-11-10' }
+
+    WebhookDelivery:
+      type: object
+      properties:
+        deliveryId: { type: string, example: whd_01JC8Z9X0C1V2B3N4M5L6K7J8H }
+        id: { type: string, description: Igual a deliveryId }
+        eventId: { type: string, example: evt_01JC8Z9X0C1V2B3N4M5L6K7J8G }
+        eventType: { type: string }
+        type: { type: string, description: Igual a eventType }
+        url: { type: string }
+        status: { type: string, enum: [pending, delivered, failed] }
+        attempts: { type: integer }
+        lastStatusCode: { type: [integer, 'null'] }
+        lastError: { type: [string, 'null'] }
+        nextAttemptAt: { type: [string, 'null'], format: date-time }
+        deliveredAt: { type: [string, 'null'], format: date-time }
+        createdAt: { type: string, format: date-time }
+        redeliveryOf: { type: [string, 'null'] }
+
+    WebhookEvent:
+      type: object
+      description: Cuerpo de toda entrega de webhook. Los campos solo se agregan; `apiVersion` cambia si alguna vez se quita o renombra uno.
+      required: [id, type, apiVersion, createdAt, merchantId, summary, data]
+      properties:
+        id: { type: string, description: 'ID del evento (evt_…), igual a X-PayBo-Event-Id; usalo para deduplicar' }
+        type: { type: string, description: 'Tipo del evento, igual a X-PayBo-Event-Type' }
+        apiVersion: { type: string, example: '2026-11-10' }
+        createdAt: { type: string, format: date-time }
+        merchantId: { type: string }
+        summary: { type: string, description: Resumen en español (una línea) }
+        data: { type: object }
+
+    ChargeEventData:
+      allOf:
+        - $ref: '#/components/schemas/Charge'
+        - type: object
+          properties:
+            late: { type: boolean, description: 'Solo charge.paid: pago llegado después del vencimiento' }
+            failureReason: { type: [string, 'null'], description: 'charge.failed: motivo (p. ej. provider_RECH, provider_BLOQ, async_payment_failed)' }
+
+    SettlementEventData:
+      type: object
+      properties:
+        dispersionId: { type: integer }
+        outcome: { type: string, enum: [confirmed, rejected] }
+        settlementStatus: { type: [string, 'null'] }
+        calcDate: { type: string, format: date }
+        currency: { type: string }
+        amountCents: { type: [integer, 'null'], description: Neto abonado }
+        grossAmountCents: { type: [integer, 'null'] }
+        commissionCents: { type: [integer, 'null'] }
+        quantity: { type: [integer, 'null'] }
+        accountMasked: { type: [string, 'null'] }
+        periodStart: { type: [string, 'null'] }
+        periodEnd: { type: [string, 'null'] }
+
+    MerchantStatusEventData:
+      type: object
+      properties:
+        merchantId: { type: string }
+        from: { type: string }
+        to: { type: string }
+        demoEndsAt: { type: [string, 'null'], format: date-time }
+
+    WebhookTestEventData:
+      type: object
+      properties:
+        merchantId: { type: string }
+        message: { type: string, example: Evento de prueba de kaia-pay }
+
+paths:
+  /v1/charges:
+    post:
+      operationId: createCharge
+      tags: [Cobros]
+      summary: Crear cobro QR
+      description: |
+        Crea un cobro QR (tool MCP `create_qr_charge`). Límites por defecto: 100 Bs por cobro y 500 Bs en 7
+        días móviles (o los del comercio; ver `GET /v1/limits`). Sin `fechaVencimiento` ni
+        `tiempoDuracion`, el QR vence a los 15 minutos (ver `CreateChargeInput`). La respuesta trae el QR
+        en base64, `serverDate` y los enlaces públicos `qr_image_url`/`qr_page_url` (quien los tenga
+        puede pagar), con el host al que llamaste. A diferencia de MCP, acá `Idempotency-Key` (o
+        `idempotencyKey` en el cuerpo) es obligatoria.
+      parameters:
+        - $ref: '#/components/parameters/idempotencyKeyRequired'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateChargeInput' }
+            example: { amount: 85.0, description: Almuerzo mesa 4, canal: WEB, externalReference: pedido-4711 }
+      responses:
+        '201':
+          description: Cobro creado (o el mismo, si repetís la Idempotency-Key)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties: { data: { $ref: '#/components/schemas/Charge' } }
+              example:
+                ok: true
+                data:
+                  chargeId: ch_01JC8Z4Q2W3E4R5T6Y7U8I9O0P
+                  reference: KPY-3f9a1c0b7d2e4a68
+                  status: qr_issued
+                  amount: '85.00'
+                  amountCents: 8500
+                  currency: BOB
+                  description: Almuerzo mesa 4
+                  expiresAt: '2026-11-10T19:30:00.000Z'
+                  serverDate: { today: '2026-11-10', timezone: America/La_Paz }
+                  qr_image_url: https://api.pay.kaialatam.com/q/AbC123.png
+                  qr_page_url: https://api.pay.kaialatam.com/q/AbC123
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/ServerError' }
+    get:
+      operationId: listCharges
+      tags: [Cobros]
+      summary: Listar cobros
+      description: Cobros del comercio, más recientes primero, con filtros y paginación por cursor (tool MCP `list_charges`).
+      parameters:
+        - { name: status, in: query, schema: { $ref: '#/components/schemas/ChargeStatus' } }
+        - { name: from, in: query, schema: { type: string, format: date-time }, description: 'Desde (ISO 8601 con desfase)' }
+        - { name: to, in: query, schema: { type: string, format: date-time }, description: 'Hasta (ISO 8601 con desfase)' }
+        - { name: externalReference, in: query, schema: { type: string, maxLength: 100 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
+        - { name: cursor, in: query, schema: { type: string, maxLength: 200 }, description: nextCursor de la página anterior }
+      responses:
+        '200':
+          description: Página de cobros
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          items: { type: array, items: { $ref: '#/components/schemas/Charge' } }
+                          nextCursor: { type: [string, 'null'] }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /v1/charges/{chargeId}:
+    get:
+      operationId: getCharge
+      tags: [Cobros]
+      summary: Obtener cobro
+      description: |
+        El cobro con su historial de estados, `qrPayable` y el PNG en `qr.imagePngBase64` (tool MCP
+        `get_charge`). Solo lectura: no emite enlaces públicos (para eso,
+        `GET /v1/charges/{chargeId}/qr`).
+      parameters:
+        - $ref: '#/components/parameters/chargeId'
+      responses:
+        '200':
+          description: Cobro
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties: { data: { $ref: '#/components/schemas/Charge' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /v1/charges/{chargeId}/qr:
+    get:
+      operationId: getQrImage
+      tags: [Cobros]
+      summary: QR del cobro (JSON o PNG)
+      description: |
+        QR y enlaces para compartir (tool MCP `get_qr_image`). Cada llamada genera enlaces nuevos; los
+        anteriores siguen valiendo hasta que vence el QR. Con `Accept: image/png` devuelve la imagen.
+        Si el QR ya no es pagable responde 410 con `qrState` y `message`.
+      parameters:
+        - $ref: '#/components/parameters/chargeId'
+      responses:
+        '200':
+          description: QR pagable
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties: { data: { $ref: '#/components/schemas/QrShare' } }
+            image/png:
+              schema: { type: string, contentMediaType: image/png }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410':
+          description: QR no pagable (pagado, vencido o anulado); `ok` sigue en true
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties: { data: { $ref: '#/components/schemas/QrShare' } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /v1/charges/{chargeId}/cancel:
+    post:
+      operationId: cancelCharge
+      tags: [Cobros]
+      summary: Anular cobro
+      description: Bloquea el QR para que no se pueda pagar (tool MCP `cancel_charge`). Irreversible; si el pago ya entró, el cobro queda pagado.
+      parameters:
+        - $ref: '#/components/parameters/chargeId'
+        - $ref: '#/components/parameters/idempotencyKeyRequired'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string, maxLength: 200 }
+            example: { reason: El cliente pagó en efectivo }
+      responses:
+        '200':
+          description: Cobro anulado o en anulación (`cancel_requested`)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          chargeId: { type: string }
+                          status: { $ref: '#/components/schemas/ChargeStatus' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /v1/charges/{chargeId}/refresh:
+    post:
+      operationId: refreshChargeStatus
+      tags: [Cobros]
+      summary: Reconsultar estado al proveedor
+      description: Fuerza la consulta del estado del cobro al proveedor de pagos (tool MCP `refresh_charge_status`). Útil si el cliente dice que ya pagó.
+      parameters:
+        - $ref: '#/components/parameters/chargeId'
+      responses:
+        '200':
+          description: Cobro actualizado
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties: { data: { $ref: '#/components/schemas/Charge' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/ServerError' }
+
+  /v1/payments/status:
+    get:
+      operationId: getPaymentStatus
+      tags: [Pagos]
+      summary: Estado de pago
+      description: Estado de pago de un cobro, solo lectura (no consulta al proveedor). Exactamente uno de `chargeId` o `reference` (tool MCP `get_payment_status`).
+      parameters:
+        - { name: chargeId, in: query, schema: { type: string }, description: ID del cobro, example: ch_01JC8Z4Q2W3E4R5T6Y7U8I9O0P }
+        - { name: reference, in: query, schema: { type: string }, description: Referencia KPY-… }
+      responses:
+        '200':
+          description: Estado de pago
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties: { data: { $ref: '#/components/schemas/PaymentStatus' } }
+              example:
+                ok: true
+                data:
+                  chargeId: ch_01JC8Z4Q2W3E4R5T6Y7U8I9O0P
+                  reference: KPY-3f9a1c0b7d2e4a68
+                  status: paid
+                  paid: true
+                  paidAt: '2026-11-10T19:12:04.000Z'
+                  amount: '85.00'
+                  amountCents: 8500
+                  currency: BOB
+                  detectedBy: webhook
+                  webhookReceived: true
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /v1/limits:
+    get:
+      operationId: getLimitsAndUsage
+      tags: [Límites]
+      summary: Límites y consumo
+      description: |
+        Límite por cobro, límite y consumo de los últimos 7 días y estado del comercio (tool MCP
+        `get_limits_and_usage`). Con Stripe habilitado agrega `byProvider` (topes USD diarios).
+      responses:
+        '200':
+          description: Límites del comercio
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties: { data: { $ref: '#/components/schemas/LimitsUsage' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /v1/settlements/latest:
+    get:
+      operationId: getLatestSettlement
+      tags: [Dispersiones]
+      summary: Última dispersión (abono)
+      description: |
+        Espejo 1:1 de la tool MCP `get_latest_settlement`. Lee de la base de Kaia-Pay (sincronizada a las
+        08:00 y 12:00 de La Paz); nunca llama al proveedor de pagos. `settlement` es null si aún no hay dispersiones.
+      responses:
+        '200':
+          description: Última dispersión del comercio
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          settlement:
+                            oneOf:
+                              - $ref: '#/components/schemas/Settlement'
+                              - type: 'null'
+                          note: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /v1/webhook:
+    get:
+      operationId: getWebhook
+      tags: [Webhook]
+      summary: Ver el webhook
+      description: Configuración y salud del webhook (tool MCP `get_webhook`). `webhook` es null si no hay; nunca trae el secreto.
+      responses:
+        '200':
+          description: Configuración, eventos disponibles y eventos por defecto
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          webhook:
+                            oneOf:
+                              - type: 'null'
+                              - $ref: '#/components/schemas/WebhookConfig'
+                          availableEvents: { type: array, items: { $ref: '#/components/schemas/WebhookEventType' } }
+                          defaultEvents: { type: array, items: { $ref: '#/components/schemas/WebhookEventType' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+    put:
+      operationId: setWebhook
+      tags: [Webhook]
+      summary: Crear o reemplazar el webhook
+      description: |
+        Guarda la URL (https pública) y genera un secreto `whsec_…` nuevo que se muestra UNA vez (sin
+        gracia para el anterior; para rotar con gracia usá `rotate-secret`). Sin `events`: un webhook
+        existente conserva los suyos y uno nuevo recibe charge.paid, charge.failed, charge.expired,
+        settlement.confirmed y settlement.rejected. Reactiva un webhook desactivado. Al repetir la
+        Idempotency-Key, `secret` vuelve null.
+      parameters:
+        - $ref: '#/components/parameters/idempotencyKeyOptional'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [url]
+              properties:
+                url: { type: string, maxLength: 500, description: https pública (sin IPs ni hosts internos) }
+                events: { type: array, minItems: 1, items: { $ref: '#/components/schemas/WebhookEventType' } }
+            example: { url: 'https://tu-dominio.com/webhooks/kaia', events: [charge.paid, charge.failed, charge.expired] }
+      responses:
+        '200':
+          description: Webhook configurado
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/WebhookConfig'
+                          - type: object
+                            properties:
+                              secret: { type: [string, 'null'], description: 'whsec_… (solo en la primera respuesta)' }
+                              signatureHeader: { type: string }
+                              note: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+    delete:
+      operationId: deleteWebhook
+      tags: [Webhook]
+      summary: Borrar el webhook
+      description: Borra la configuración; las entregas pendientes quedan `failed` (`webhook_deleted`).
+      parameters:
+        - $ref: '#/components/parameters/idempotencyKeyOptional'
+      responses:
+        '200':
+          description: Borrado
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          deleted: { const: true }
+                          cancelledDeliveries: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /v1/webhook/rotate-secret:
+    post:
+      operationId: rotateWebhookSecret
+      tags: [Webhook]
+      summary: Rotar el secreto con gracia de 24 h
+      description: |
+        Secreto nuevo (se muestra una vez) y `graceUntil` (+24 h). En ese plazo cada entrega lleva
+        `X-PayBo-Signature: t=…,v1=<nuevo>,v1=<anterior>`; después, solo la nueva. Rotar otra vez dentro
+        de la gracia descarta el secreto más antiguo.
+      parameters:
+        - $ref: '#/components/parameters/idempotencyKeyOptional'
+      responses:
+        '200':
+          description: Secreto rotado
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          secret: { type: [string, 'null'] }
+                          graceUntil: { type: string, format: date-time }
+                          signatureHeader: { type: string }
+                          note: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /v1/webhook/test:
+    post:
+      operationId: testWebhook
+      tags: [Webhook]
+      summary: Enviar un evento webhook.test
+      description: Encola un `webhook.test` y lo intenta enviar en el acto (sigue con reintentos si falla). Se envía aunque el webhook esté desactivado (no lo reactiva).
+      parameters:
+        - $ref: '#/components/parameters/idempotencyKeyOptional'
+      responses:
+        '201':
+          description: Entrega creada e intentada
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties: { data: { $ref: '#/components/schemas/WebhookDelivery' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /v1/webhook/deliveries:
+    get:
+      operationId: listWebhookDeliveries
+      tags: [Webhook]
+      summary: Entregas del webhook
+      description: Entregas más recientes primero, con intentos, último código HTTP y error.
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [pending, delivered, failed] } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
+        - { name: cursor, in: query, schema: { type: string, maxLength: 200 }, description: nextCursor de la página anterior }
+      responses:
+        '200':
+          description: Página de entregas
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          items: { type: array, items: { $ref: '#/components/schemas/WebhookDelivery' } }
+                          nextCursor: { type: [string, 'null'] }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /v1/webhook/deliveries/{deliveryId}/redeliver:
+    post:
+      operationId: redeliverWebhook
+      tags: [Webhook]
+      summary: Reenviar una entrega
+      description: Encola una copia de una entrega tuya (mismo `eventId` y cuerpo, intentos nuevos) a la URL vigente; la envía el worker. No reactiva un webhook desactivado.
+      parameters:
+        - $ref: '#/components/parameters/deliveryId'
+        - $ref: '#/components/parameters/idempotencyKeyOptional'
+      responses:
+        '202':
+          description: Copia encolada (con `redeliveryOf`)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties: { data: { $ref: '#/components/schemas/WebhookDelivery' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /v1/test/charges/{chargeId}/pay:
+    post:
+      operationId: sandboxPayCharge
+      tags: [Sandbox]
+      x-sandbox-only: true
+      servers:
+        - url: https://sandbox.pay.kaialatam.com
+      summary: Simular el pago de un cobro
+      description: |
+        El simulador de cobros registra el pago y envía el webhook firmado a la app, que concilia como en
+        producción (el cobro pasa a `paid` y sale `charge.paid`). Un `amountCents` distinto al del cobro
+        deja el cobro sin pagar (mismatch).
+      parameters:
+        - $ref: '#/components/parameters/chargeId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                amountCents: { type: integer, minimum: 1, description: 'Def. el monto del cobro' }
+                payerName: { type: string, maxLength: 100 }
+                payerDocument: { type: string, maxLength: 20 }
+            example: { payerName: Juan Pérez }
+      responses:
+        '200':
+          description: Pago simulado
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          chargeId: { type: string }
+                          status: { $ref: '#/components/schemas/ChargeStatus' }
+                          payment: { type: object }
+                          webhook: { type: object }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /v1/test/charges/{chargeId}/fail:
+    post:
+      operationId: sandboxFailCharge
+      tags: [Sandbox]
+      x-sandbox-only: true
+      servers:
+        - url: https://sandbox.pay.kaialatam.com
+      summary: Simular un QR rechazado o bloqueado
+      description: El QR queda RECH/BLOQ en el simulador y se reconsulta en el acto; el cobro queda `expired` y salen `charge.expired` y `charge.failed`.
+      parameters:
+        - $ref: '#/components/parameters/chargeId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [as]
+              properties:
+                as: { type: string, enum: [rejected, blocked] }
+            example: { as: rejected }
+      responses:
+        '200':
+          description: QR fallido
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          chargeId: { type: string }
+                          providerState: { type: string, enum: [rejected, blocked] }
+                          charge: { $ref: '#/components/schemas/Charge' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/test/settlements:
+    post:
+      operationId: sandboxSettlement
+      tags: [Sandbox]
+      x-sandbox-only: true
+      servers:
+        - url: https://sandbox.pay.kaialatam.com
+      summary: Simular la dispersión de un día
+      description: |
+        Calcula en el simulador la dispersión del comercio con sus pagos de `date` y corre en el acto la
+        sincronización (como a las 08:00/12:00). Con `Confirmed`/`Rejected` sale el webhook
+        `settlement.confirmed`/`settlement.rejected` (si está en tus events). Llamarlo de nuevo con otro
+        status actualiza la misma dispersión (p. ej. `pending` → `Confirmed`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                date: { type: string, pattern: '^\d{4}-\d{2}-\d{2}$', description: 'Día de los pagos (def. ayer en La Paz)' }
+                status: { type: string, enum: [Confirmed, Rejected, pending] }
+            example: { date: '2026-11-09', status: Confirmed }
+      responses:
+        '200':
+          description: Dispersión calculada y sincronizada
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          dispersion: { type: object }
+                          sync: { type: object }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /v1/test/errors:
+    post:
+      operationId: sandboxForceError
+      tags: [Sandbox]
+      x-sandbox-only: true
+      servers:
+        - url: https://sandbox.pay.kaialatam.com
+      summary: Forzar errores del proveedor simulado
+      description: |
+        Las próximas `times` llamadas a `op` responden `codReturn` o se cuelgan hasta el timeout.
+        `details` y `bloqued` afectan solo a tu comercio; `consultarDispersiones` y
+        `consultarTransaccionesDispersion` son globales (las consume la próxima consulta). Esta copia
+        pública lista las operaciones de consulta y anulación; no incluye la de emisión del QR.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [op, codReturn]
+              properties:
+                op: { type: string, enum: [details, bloqued, consultarDispersiones, consultarTransaccionesDispersion] }
+                codReturn: { type: string, description: "Código (1-8 alfanuméricos) o 'timeout'", example: '9001' }
+                txtReturn: { type: string, maxLength: 200 }
+                times: { type: integer, minimum: 1, maximum: 10, default: 1 }
+            example: { op: details, codReturn: '9001', times: 1 }
+      responses:
+        '200':
+          description: Error programado
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          op: { type: string }
+                          scope: { type: string, enum: [merchant, global] }
+                          fault: { type: string }
+                          times: { type: integer }
+                          note: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/test/webhook-sink:
+    post:
+      operationId: sandboxCreateWebhookSink
+      tags: [Sandbox]
+      x-sandbox-only: true
+      servers:
+        - url: https://sandbox.pay.kaialatam.com
+      summary: Crear un receptor de webhooks de prueba
+      description: |
+        Crea un sink en `/v1/test/webhook-sink/{token}` y (por defecto) lo configura como tu webhook con
+        TODOS los eventos. Devuelve el secreto `whsec_` (una vez) para que practiques la verificación.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                configureWebhook: { type: boolean, default: true }
+                events: { type: array, minItems: 1, items: { $ref: '#/components/schemas/WebhookEventType' } }
+            example: { configureWebhook: true }
+      responses:
+        '201':
+          description: Sink creado
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          token: { type: string }
+                          url: { type: string }
+                          webhook: { type: [object, 'null'], description: Respuesta de PUT /v1/webhook (con secret) }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/test/webhook-sink/{token}:
+    get:
+      operationId: sandboxGetWebhookSink
+      tags: [Sandbox]
+      x-sandbox-only: true
+      servers:
+        - url: https://sandbox.pay.kaialatam.com
+      summary: Ver lo que recibió el sink
+      description: Últimas 50 peticiones recibidas (más recientes primero) con cabeceras relevantes (`content-type`, `user-agent`, `x-paybo-*`) y cuerpo crudo. Key del comercio dueño (o admin).
+      security:
+        - merchantApiKey: []
+        - sandboxAdminKey: []
+      parameters:
+        - $ref: '#/components/parameters/sinkToken'
+      responses:
+        '200':
+          description: Peticiones recibidas
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          token: { type: string }
+                          merchantId: { type: string }
+                          createdAt: { type: string, format: date-time }
+                          count: { type: integer }
+                          requests:
+                            type: array
+                            items:
+                              type: object
+                              properties:
+                                receivedAt: { type: string, format: date-time }
+                                method: { type: string }
+                                headers: { type: object, additionalProperties: { type: string } }
+                                body: { type: string }
+                                bodyBytes: { type: integer }
+                                truncated: { type: boolean }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      operationId: sandboxReceiveWebhookSink
+      tags: [Sandbox]
+      x-sandbox-only: true
+      servers:
+        - url: https://sandbox.pay.kaialatam.com
+      summary: Receptor del sink (URL del webhook)
+      description: Sin autenticación (es la URL que llama el webhook). Guarda el cuerpo crudo (hasta 64 KB).
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/sinkToken'
+      requestBody:
+        content:
+          '*/*':
+            schema: {}
+      responses:
+        '200':
+          description: Recibido
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties: { data: { type: object, properties: { received: { const: true } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /v1/test/admin/merchants:
+    post:
+      operationId: sandboxAdminCreateMerchant
+      tags: [Sandbox admin]
+      x-sandbox-only: true
+      servers:
+        - url: https://sandbox.pay.kaialatam.com
+      summary: Crear comercio de prueba (interno)
+      description: Comercio ACTIVO con datos ficticios válidos, registrado en el simulador. Devuelve la key `pbk_test_` (solo en el sandbox).
+      security:
+        - sandboxAdminKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fullName, email]
+              properties:
+                fullName: { type: string, minLength: 3, maxLength: 120 }
+                email: { type: string, format: email }
+                displayName: { type: string }
+                commissionPercent: { type: number, minimum: 0, maximum: 100 }
+            example: { fullName: Ana Rojas Prueba, email: dev@comercio.com, displayName: Tienda Sandbox }
+      responses:
+        '201':
+          description: Comercio creado
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          merchant: { type: object }
+                          apiKey: { type: string, description: 'pbk_test_… (se muestra una vez)' }
+                          apiKeyPrefix: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    get:
+      operationId: sandboxAdminListMerchants
+      tags: [Sandbox admin]
+      x-sandbox-only: true
+      servers:
+        - url: https://sandbox.pay.kaialatam.com
+      summary: Listar comercios de prueba (interno)
+      security:
+        - sandboxAdminKey: []
+      responses:
+        '200':
+          description: Comercios del sandbox
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          items: { type: array, items: { type: object } }
+                          count: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/test/admin/merchants/{id}/rotate-key:
+    post:
+      operationId: sandboxAdminRotateKey
+      tags: [Sandbox admin]
+      x-sandbox-only: true
+      servers:
+        - url: https://sandbox.pay.kaialatam.com
+      summary: Rotar la key de un comercio de prueba (interno)
+      description: Revoca todas las keys del comercio y devuelve una `pbk_test_` nueva.
+      security:
+        - sandboxAdminKey: []
+      parameters:
+        - $ref: '#/components/parameters/sandboxMerchantId'
+      responses:
+        '200':
+          description: Key nueva
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          merchantId: { type: string }
+                          revokedKeys: { type: integer }
+                          apiKey: { type: string }
+                          apiKeyPrefix: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /v1/test/admin/reset:
+    post:
+      operationId: sandboxAdminReset
+      tags: [Sandbox admin]
+      x-sandbox-only: true
+      servers:
+        - url: https://sandbox.pay.kaialatam.com
+      summary: Borrar todos los datos del sandbox (interno)
+      security:
+        - sandboxAdminKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirm]
+              properties:
+                confirm: { const: RESET }
+            example: { confirm: RESET }
+      responses:
+        '200':
+          description: Datos borrados
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkResponse'
+                  - properties: { data: { type: object, properties: { reset: { const: true } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+webhooks:
+  charge.paid:
+    x-default-event: true
+    post:
+      operationId: webhookChargePaid
+      summary: Cobro pagado
+      description: "El cobro quedó `paid` o `paid_late` (`data.late` en true). Evento por defecto."
+      parameters: &webhookHeaders
+        - name: X-PayBo-Signature
+          in: header
+          required: true
+          schema: { type: string }
+          description: 't=<unix>,v1=<hex HMAC-SHA256(secreto, "<t>.<cuerpo>")>. Durante 24 h tras rotar llega un segundo v1= (secreto anterior).'
+          example: t=1762801924,v1=5f2b0c…
+        - name: X-PayBo-Event-Id
+          in: header
+          required: true
+          schema: { type: string }
+        - name: X-PayBo-Event-Type
+          in: header
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/WebhookEvent'
+                - properties: { data: { $ref: '#/components/schemas/ChargeEventData' } }
+            example:
+              id: evt_01JC8ZB2N3M4K5J6H7G8F9D0S1
+              type: charge.paid
+              apiVersion: '2026-11-10'
+              createdAt: '2026-11-10T19:12:05.000Z'
+              merchantId: mer_01JC7Y0A1B2C3D4E5F6G7H8J9K
+              summary: Te pagaron Bs 85,00 — Almuerzo mesa 4 (ref. KPY-3f9a1c0b7d2e4a68).
+              data:
+                chargeId: ch_01JC8Z4Q2W3E4R5T6Y7U8I9O0P
+                reference: KPY-3f9a1c0b7d2e4a68
+                status: paid
+                amount: '85.00'
+                amountCents: 8500
+                currency: BOB
+                paidAt: '2026-11-10T19:12:04.000Z'
+                late: false
+      responses: &webhookResponses
+        '200':
+          description: Cualquier 2xx confirma la entrega
+  charge.failed:
+    x-default-event: true
+    post:
+      operationId: webhookChargeFailed
+      summary: Cobro fallido
+      description: El cobro terminó sin pago por un fallo (generación del QR, QR rechazado/bloqueado por el proveedor, pago asíncrono fallido). `data.failureReason` trae el motivo. Evento por defecto.
+      parameters: *webhookHeaders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/WebhookEvent'
+                - properties: { data: { $ref: '#/components/schemas/ChargeEventData' } }
+      responses: *webhookResponses
+  charge.expired:
+    x-default-event: true
+    post:
+      operationId: webhookChargeExpired
+      summary: Cobro vencido
+      description: Venció sin pagarse (también cuando el proveedor rechaza o bloquea el QR). Evento por defecto.
+      parameters: *webhookHeaders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/WebhookEvent'
+                - properties: { data: { $ref: '#/components/schemas/ChargeEventData' } }
+      responses: *webhookResponses
+  charge.created:
+    post:
+      operationId: webhookChargeCreated
+      summary: Cobro creado
+      description: Se emitió un QR nuevo. Opt-in (incluilo en `events`).
+      parameters: *webhookHeaders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/WebhookEvent'
+                - properties: { data: { $ref: '#/components/schemas/ChargeEventData' } }
+      responses: *webhookResponses
+  charge.cancelled:
+    post:
+      operationId: webhookChargeCancelled
+      summary: Cobro anulado
+      description: El QR quedó bloqueado por una anulación. Opt-in.
+      parameters: *webhookHeaders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/WebhookEvent'
+                - properties: { data: { $ref: '#/components/schemas/ChargeEventData' } }
+      responses: *webhookResponses
+  settlement.confirmed:
+    x-default-event: true
+    post:
+      operationId: webhookSettlementConfirmed
+      summary: Dispersión confirmada
+      description: El proveedor de pagos confirmó el abono de una dispersión. Evento por defecto en webhooks nuevos.
+      parameters: *webhookHeaders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/WebhookEvent'
+                - properties: { data: { $ref: '#/components/schemas/SettlementEventData' } }
+            example:
+              id: evt_01JC9A0B1C2D3E4F5G6H7J8K9L
+              type: settlement.confirmed
+              apiVersion: '2026-11-10'
+              createdAt: '2026-11-11T12:00:43.000Z'
+              merchantId: mer_01JC7Y0A1B2C3D4E5F6G7H8J9K
+              summary: Se confirmó el abono de tu dispersión por Bs 1.477,50.
+              data:
+                dispersionId: 48211
+                outcome: confirmed
+                settlementStatus: Confirmed
+                calcDate: '2026-11-10'
+                currency: BOB
+                amountCents: 147750
+                grossAmountCents: 150000
+                commissionCents: 2250
+                quantity: 18
+                accountMasked: '****7890'
+                periodStart: '2026-11-09T00:00:00'
+                periodEnd: '2026-11-09T23:59:59'
+      responses: *webhookResponses
+  settlement.rejected:
+    x-default-event: true
+    post:
+      operationId: webhookSettlementRejected
+      summary: Dispersión rechazada
+      description: El proveedor de pagos rechazó el abono (final). Evento por defecto en webhooks nuevos.
+      parameters: *webhookHeaders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/WebhookEvent'
+                - properties: { data: { $ref: '#/components/schemas/SettlementEventData' } }
+      responses: *webhookResponses
+  merchant.status_changed:
+    post:
+      operationId: webhookMerchantStatusChanged
+      summary: Cambió el estado del comercio
+      description: Por ejemplo `active` → `paused`. Opt-in.
+      parameters: *webhookHeaders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/WebhookEvent'
+                - properties: { data: { $ref: '#/components/schemas/MerchantStatusEventData' } }
+      responses: *webhookResponses
+  webhook.test:
+    post:
+      operationId: webhookTest
+      summary: Evento de prueba
+      description: Solo lo dispara `POST /v1/webhook/test` (o la tool MCP `test_webhook`); no se suscribe.
+      parameters: *webhookHeaders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/WebhookEvent'
+                - properties: { data: { $ref: '#/components/schemas/WebhookTestEventData' } }
+      responses: *webhookResponses

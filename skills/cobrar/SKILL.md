@@ -12,7 +12,7 @@ Punto de venta agéntico: el comercio dice el monto y la glosa; el servidor emit
 
 ## Reglas
 
-1. Pase a `create_qr_charge` el monto en Bs y la glosa que dijo el comercio. Si falta uno de los dos, pregúntelo. `amount` es libre a propósito: Tesabiz (spec v5.7) lo exige como `importe` en `encript64`. No lo cambie por su cuenta y no invente un precio de catálogo. En v1 no hay carrito ni catálogo de SKU.
+1. Pase a `create_qr_charge` el monto en Bs y la glosa que dijo el comercio. Si falta uno de los dos, pregúntelo. `amount` es un monto libre en bolivianos (BOB) y tiene que ser exactamente el que indicó el comercio: no lo redondee, no lo cambie por su cuenta y no invente un precio. En v1 no hay carrito ni catálogo de SKU.
 2. La imagen PNG, `qr_image_url` y `qr_page_url` salen solo de la respuesta de `create_qr_charge` o, si hay que volver a mostrarlo, de `get_qr_image`. Copie esos valores tal cual. Nunca invente ni reescriba una URL de pago ni un base64.
 3. Antes de decir que el QR ya se puede mostrar al cliente, lea en voz alta el `amount`, la `currency` y la `description` de la respuesta. Espere una confirmación explícita del comercio. Si la MCP App está visible, esa confirmación es el botón de la vista; no anticipe el QR en el texto.
 4. Si `amount` o `description` de la herramienta no coinciden con lo que pidió el comercio, deténgase y muestre las cifras de la herramienta.
